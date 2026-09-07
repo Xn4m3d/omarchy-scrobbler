@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "xn4m3d.scrobbler",
+  "name": "Scrobbler",
+  "version": "1.2.1",
+  "author": "Xn4m3d",
+  "license": "MIT",
+  "description": "Last.fm scrobbling from Omarchy's media source. Optional bar icon, API keys in the panel.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Scrobbler",
+    "description": "Last.fm scrobbling. The bar icon is optional and can be turned off in the panel without stopping scrobbles.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showInBar": true
+    },
+    "schema": [
+      {
+        "key": "showInBar",
+        "type": "boolean",
+        "label": "Show in bar",
+        "description": "The bar icon is optional. Turning it off does not stop scrobbling.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

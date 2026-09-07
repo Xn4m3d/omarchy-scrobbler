@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Last.fm helper for the xn4m3d.scrobbler Omarchy plugin. Stdlib only."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+API_ROOT = "https://ws.audioscrobbler.com/2.0/"
+AUTH_URL = "https://www.last.fm/api/auth/"
+RETRYABLE = {11, 16}
+REAUTH = {9}
+
+
+def xdg_config() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def xdg_state() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+
+
+def config_path() -> Path:
+    return xdg_config() / "omarchy" / "scrobbler.json"
+
+
+def queue_path() -> Path:
+    return xdg_state() / "omarchy" / "scrobbler" / "queue.json"
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "apiKey": "",
+        "apiSecret": "",
+        "sessionKey": "",
+        "username": "",
+        "requirePlaybackStream": True,
+        "ignoreBrowsers": True,
+        "ignorePlayers": [
+            "firefox",
+            "firefox-esr",
+            "librewolf",
+            "chromium",
+            "google-chrome",
+            "chrome",
+            "brave",
+            "brave-browser",
+            "brave-origin",
+            "vivaldi",
+            "microsoft-edge",
+            "msedge",
+            "zen",
+            "zen-browser",
+            "qutebrowser",
+            "epiphany",
+            "gnome-www-browser",
+        ],
+        "scrobbleEnabled": True,
+    }
+
+
+def emit(payload: dict[str, Any], code: int = 0) -> int:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return code
+
+
+def fail(message: str, code: int = 1, **extra: Any) -> int:
+    payload = {"ok": False, "error": message}
+    payload.update(extra)
+    return emit(payload, code)
+
+
+def load_json(path: Path, fallback: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return fallback
+    except (OSError, json.JSONDecodeError):
+        return fallback
+
+
+def atomic_write(path: Path, payload: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    tmp.replace(path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def load_config() -> dict[str, Any]:
+    cfg = default_config()
+    raw = load_json(config_path(), {})
+    if isinstance(raw, dict):
+        cfg.update({k: v for k, v in raw.items() if k in cfg or k in ("apiKey", "apiSecret", "sessionKey", "username")})
+        for key in ("requirePlaybackStream", "ignoreBrowsers", "scrobbleEnabled"):
+            if key in raw:
+                cfg[key] = bool(raw[key])
+        if isinstance(raw.get("ignorePlayers"), list) and raw["ignorePlayers"]:
+            names = []
+            for item in raw["ignorePlayers"]:
+                name = str(item or "").strip().lower()
+                if name and name not in names:
+                    names.append(name)
+            if names:
+                cfg["ignorePlayers"] = names
+        for key in ("apiKey", "apiSecret", "sessionKey", "username"):
+            cfg[key] = str(raw.get(key) or "")
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    atomic_write(config_path(), cfg, 0o600)
+
+
+def load_queue() -> list[dict[str, Any]]:
+    raw = load_json(queue_path(), {"items": []})
+    if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+        return [item for item in raw["items"] if isinstance(item, dict)]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def save_queue(items: list[dict[str, Any]]) -> None:
+    atomic_write(queue_path(), {"items": items}, 0o600)
+
+
+def sign(params: dict[str, str], secret: str) -> str:
+    parts = "".join(key + params[key] for key in sorted(params) if key not in ("format", "callback", "api_sig"))
+    return hashlib.md5((parts + secret).encode("utf-8")).hexdigest()
+
+
+def api_key_hint(key: str) -> str:
+    if len(key) < 8:
+        return "set" if key else ""
+    return f"{key[:4]}…{key[-4:]}"
+
+
+def lastfm_call(cfg: dict[str, Any], method: str, extra: dict[str, str] | None = None, *, write: bool = False, auth: bool = False) -> dict[str, Any]:
+    params: dict[str, str] = {"method": method, "api_key": cfg["apiKey"]}
+    if extra:
+        params.update({k: str(v) for k, v in extra.items() if v is not None and str(v) != ""})
+    if auth:
+        if not cfg.get("sessionKey"):
+            return {"ok": False, "error": "not authenticated", "code": 4}
+        params["sk"] = cfg["sessionKey"]
+    params["api_sig"] = sign(params, cfg["apiSecret"])
+    params["format"] = "json"
+    # Last.fm write methods must be POST; GET is fine for reads, but POST
+    # is accepted for every method and keeps auth.getToken in one path.
+    request = urllib.request.Request(
+        API_ROOT,
+        data=urllib.parse.urlencode(params).encode("utf-8"),
+        method="POST",
+        headers={"User-Agent": "xn4m3d.scrobbler/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8")
+            http_status = response.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        http_status = exc.code
+    except urllib.error.URLError as exc:
+        return {"ok": False, "error": f"network error: {exc.reason}", "retry": True, "code": 2}
+
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {"ok": False, "error": f"invalid Last.fm response (HTTP {http_status})", "retry": True, "code": 2}
+
+    if isinstance(data, dict) and "error" in data:
+        err = int(data.get("error") or 0)
+        message = str(data.get("message") or "Last.fm error")
+        if err in REAUTH:
+            return {"ok": False, "error": message, "lastfmError": err, "reauth": True, "code": 4}
+        if err in RETRYABLE:
+            return {"ok": False, "error": message, "lastfmError": err, "retry": True, "code": 2}
+        return {"ok": False, "error": message, "lastfmError": err, "code": 3}
+
+    return {"ok": True, "data": data, "httpStatus": http_status}
+
+
+def read_json_flag(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(fail(f"invalid JSON: {exc}")) from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit(fail("JSON payload must be an object"))
+    return parsed
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    path = config_path()
+    mode = None
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    return emit(
+        {
+            "ok": True,
+            "hasApiKey": bool(cfg["apiKey"]),
+            "hasApiSecret": bool(cfg["apiSecret"]),
+            "hasSession": bool(cfg["sessionKey"] and cfg["username"]),
+            "username": cfg["username"],
+            "apiKeyHint": api_key_hint(cfg["apiKey"]),
+            "requirePlaybackStream": bool(cfg["requirePlaybackStream"]),
+            "ignoreBrowsers": bool(cfg["ignoreBrowsers"]),
+            "ignorePlayers": cfg["ignorePlayers"],
+            "scrobbleEnabled": bool(cfg["scrobbleEnabled"]),
+            "queueLength": len(load_queue()),
+            "configPath": str(path),
+            "configMode": mode,
+        }
+    )
+
+
+def cmd_set_keys(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.api_key is not None:
+        cfg["apiKey"] = args.api_key.strip()
+    if args.api_secret is not None:
+        cfg["apiSecret"] = args.api_secret.strip()
+    if not cfg["apiKey"] or not cfg["apiSecret"]:
+        return fail("api key and shared secret are both required")
+    cfg["sessionKey"] = ""
+    cfg["username"] = ""
+    save_config(cfg)
+    return cmd_status(args)
+
+
+def cmd_config_set(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.require_playback_stream is not None:
+        cfg["requirePlaybackStream"] = args.require_playback_stream
+    if args.ignore_browsers is not None:
+        cfg["ignoreBrowsers"] = args.ignore_browsers
+    if args.scrobble_enabled is not None:
+        cfg["scrobbleEnabled"] = args.scrobble_enabled
+    save_config(cfg)
+    return cmd_status(args)
+
+
+def cmd_auth_token(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if not cfg["apiKey"] or not cfg["apiSecret"]:
+        return fail("set the API key and shared secret first")
+    result = lastfm_call(cfg, "auth.getToken", write=True)
+    if not result["ok"]:
+        return emit(result, int(result.get("code") or 1))
+    token = str((result.get("data") or {}).get("token") or "")
+    if not token:
+        return fail("Last.fm did not return a token")
+    url = f"{AUTH_URL}?api_key={urllib.parse.quote(cfg['apiKey'])}&token={urllib.parse.quote(token)}"
+    return emit({"ok": True, "token": token, "url": url})
+
+
+def cmd_auth_session(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if not cfg["apiKey"] or not cfg["apiSecret"]:
+        return fail("set the API key and shared secret first")
+    token = (args.token or "").strip()
+    if not token:
+        return fail("token is required")
+    result = lastfm_call(cfg, "auth.getSession", {"token": token}, write=True)
+    if not result["ok"]:
+        return emit(result, int(result.get("code") or 1))
+    session = (result.get("data") or {}).get("session") or {}
+    key = str(session.get("key") or "")
+    name = str(session.get("name") or "")
+    if not key or not name:
+        return fail("Last.fm did not return a session")
+    cfg["sessionKey"] = key
+    cfg["username"] = name
+    save_config(cfg)
+    return emit({"ok": True, "username": name, "hasSession": True})
+
+
+def cmd_logout(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cfg["sessionKey"] = ""
+    cfg["username"] = ""
+    save_config(cfg)
+    return cmd_status(_args)
+
+
+def cmd_nowplaying(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    payload = read_json_flag(args.json)
+    artist = str(payload.get("artist") or args.artist or "").strip()
+    track = str(payload.get("track") or args.track or "").strip()
+    if not artist or not track:
+        return fail("artist and track are required")
+    extra = {"artist": artist, "track": track}
+    album = str(payload.get("album") or args.album or "").strip()
+    if album:
+        extra["album"] = album
+    duration = payload.get("duration") if payload.get("duration") is not None else args.duration
+    if duration not in (None, ""):
+        extra["duration"] = str(int(duration))
+    result = lastfm_call(cfg, "track.updateNowPlaying", extra, write=True, auth=True)
+    if not result["ok"]:
+        return emit(result, int(result.get("code") or 1))
+    return emit({"ok": True, "nowPlaying": True, "artist": artist, "track": track})
+
+
+def enqueue_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    artist = str(item.get("artist") or "").strip()
+    track = str(item.get("track") or "").strip()
+    timestamp = int(item.get("timestamp") or 0)
+    if not artist or not track or timestamp <= 0:
+        return None
+    row = {"artist": artist, "track": track, "timestamp": timestamp}
+    for key in ("album", "albumArtist", "duration", "chosenByUser"):
+        if item.get(key) not in (None, ""):
+            row[key] = item[key]
+    return row
+
+
+def cmd_enqueue(args: argparse.Namespace) -> int:
+    payload = read_json_flag(args.json)
+    item = enqueue_item(payload)
+    if not item:
+        return fail("artist, track and timestamp are required")
+    items = load_queue()
+    items.append(item)
+    save_queue(items)
+    return emit({"ok": True, "queued": True, "queueLength": len(items)})
+
+
+def scrobble_batch(cfg: dict[str, Any], batch: list[dict[str, Any]]) -> dict[str, Any]:
+    extra: dict[str, str] = {}
+    for i, item in enumerate(batch):
+        extra[f"artist[{i}]"] = str(item["artist"])
+        extra[f"track[{i}]"] = str(item["track"])
+        extra[f"timestamp[{i}]"] = str(int(item["timestamp"]))
+        if item.get("album"):
+            extra[f"album[{i}]"] = str(item["album"])
+        if item.get("albumArtist"):
+            extra[f"albumArtist[{i}]"] = str(item["albumArtist"])
+        if item.get("duration"):
+            extra[f"duration[{i}]"] = str(int(item["duration"]))
+        if item.get("chosenByUser") is not None:
+            extra[f"chosenByUser[{i}]"] = "1" if item["chosenByUser"] else "0"
+    return lastfm_call(cfg, "track.scrobble", extra, write=True, auth=True)
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    payload = read_json_flag(args.json)
+    item = enqueue_item(payload)
+    if not item:
+        return fail("artist, track and timestamp are required")
+    items = load_queue()
+    items.append(item)
+    save_queue(items)
+    return cmd_flush(args)
+
+
+def cmd_flush(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    items = load_queue()
+    if not items:
+        return emit({"ok": True, "flushed": 0, "remaining": 0})
+    flushed = 0
+    remaining: list[dict[str, Any]] = []
+    i = 0
+    while i < len(items):
+        batch = items[i : i + 50]
+        result = scrobble_batch(cfg, batch)
+        if not result["ok"]:
+            remaining.extend(items[i:])
+            save_queue(remaining)
+            result["flushed"] = flushed
+            result["remaining"] = len(remaining)
+            return emit(result, int(result.get("code") or 1))
+        flushed += len(batch)
+        i += len(batch)
+    save_queue([])
+    return emit({"ok": True, "flushed": flushed, "remaining": 0})
+
+
+def cmd_love(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    payload = read_json_flag(args.json)
+    artist = str(payload.get("artist") or args.artist or "").strip()
+    track = str(payload.get("track") or args.track or "").strip()
+    if not artist or not track:
+        return fail("artist and track are required")
+    method = "track.unlove" if args.unlove else "track.love"
+    result = lastfm_call(cfg, method, {"artist": artist, "track": track}, write=True, auth=True)
+    if not result["ok"]:
+        return emit(result, int(result.get("code") or 1))
+    return emit({"ok": True, "loved": not args.unlove, "artist": artist, "track": track})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="lastfm", description="Last.fm helper for xn4m3d.scrobbler")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+    p = sub.add_parser("set-keys")
+    p.add_argument("--api-key")
+    p.add_argument("--api-secret")
+
+    p = sub.add_parser("config-set")
+    p.add_argument("--require-playback-stream", type=lambda v: v.lower() in ("1", "true", "yes", "on"))
+    p.add_argument("--ignore-browsers", type=lambda v: v.lower() in ("1", "true", "yes", "on"))
+    p.add_argument("--scrobble-enabled", type=lambda v: v.lower() in ("1", "true", "yes", "on"))
+
+    sub.add_parser("auth-token")
+    p = sub.add_parser("auth-session")
+    p.add_argument("--token", required=True)
+    sub.add_parser("logout")
+
+    p = sub.add_parser("nowplaying")
+    p.add_argument("--json")
+    p.add_argument("--artist")
+    p.add_argument("--track")
+    p.add_argument("--album")
+    p.add_argument("--duration", type=int)
+
+    p = sub.add_parser("enqueue")
+    p.add_argument("--json", required=True)
+    p = sub.add_parser("submit")
+    p.add_argument("--json", required=True)
+    sub.add_parser("flush")
+
+    p = sub.add_parser("love")
+    p.add_argument("--json")
+    p.add_argument("--artist")
+    p.add_argument("--track")
+    p.add_argument("--unlove", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    commands = {
+        "status": cmd_status,
+        "set-keys": cmd_set_keys,
+        "config-set": cmd_config_set,
+        "auth-token": cmd_auth_token,
+        "auth-session": cmd_auth_session,
+        "logout": cmd_logout,
+        "nowplaying": cmd_nowplaying,
+        "enqueue": cmd_enqueue,
+        "submit": cmd_submit,
+        "flush": cmd_flush,
+        "love": cmd_love,
+    }
+    return commands[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
